@@ -1,17 +1,15 @@
 /**
  * PROJECT ATLAS — Persistent Engineering Black Box Store (Level 2)
  *
- * Persists verified workcell facts, debunked/outdated claims, citations,
- * and dynamic engineering entries to `candidate/black-box/handover.json`.
+ * Isomorphic ES module (works identically in headless Node.js and the Vite browser dashboard).
+ * Persists verified workcell facts, debunked/outdated claims, citations, and custom entries
+ * to `candidate/black-box/handover.json` (Node) and `/api/black-box` (`data.json` in browser).
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HANDOVER_JSON_PATH = path.join(__dirname, 'handover.json');
-const HANDOVER_MD_PATH = path.join(__dirname, 'handover.md');
+const IS_NODE =
+  typeof process !== 'undefined' &&
+  Boolean(process.versions && process.versions.node) &&
+  typeof window === 'undefined';
 
 export const BLACK_BOX_STATUS = {
   implemented: true,
@@ -20,9 +18,44 @@ export const BLACK_BOX_STATUS = {
   message: 'Persistent Black Box handover active with verified facts, debunked claims, and shift-record citations.',
 };
 
-function readStore() {
-  if (!fs.existsSync(HANDOVER_JSON_PATH)) {
-    return {
+async function getNodePaths() {
+  const fsMod = 'node:fs';
+  const pathMod = 'node:path';
+  const urlMod = 'node:url';
+  const fs = await import(/* @vite-ignore */ fsMod);
+  const path = await import(/* @vite-ignore */ pathMod);
+  const { fileURLToPath } = await import(/* @vite-ignore */ urlMod);
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  return {
+    fs,
+    handoverJsonPath: path.join(dir, 'handover.json'),
+    handoverDataPath: path.join(dir, 'data.json'),
+    handoverMdPath: path.join(dir, 'handover.md'),
+  };
+}
+
+async function readStore() {
+  if (IS_NODE) {
+    const { fs, handoverJsonPath } = await getNodePaths();
+    if (!fs.existsSync(handoverJsonPath)) {
+      return {
+        schemaVersion: '1.0.0',
+        workcell: 'ATLAS-6R Cell 04',
+        verifiedFacts: [],
+        debunkedClaims: [],
+        workcellChanges: [],
+        keyFiles: [],
+        nextActions: [],
+        customEntries: [],
+      };
+    }
+    return JSON.parse(fs.readFileSync(handoverJsonPath, 'utf8'));
+  }
+
+  const res = await fetch('/api/black-box');
+  const json = await res.json();
+  return (
+    json.data || {
       schemaVersion: '1.0.0',
       workcell: 'ATLAS-6R Cell 04',
       verifiedFacts: [],
@@ -31,14 +64,25 @@ function readStore() {
       keyFiles: [],
       nextActions: [],
       customEntries: [],
-    };
-  }
-  return JSON.parse(fs.readFileSync(HANDOVER_JSON_PATH, 'utf8'));
+    }
+  );
 }
 
-function writeStore(data) {
+async function writeStore(data) {
   data.updatedAt = new Date().toISOString();
-  fs.writeFileSync(HANDOVER_JSON_PATH, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  if (IS_NODE) {
+    const { fs, handoverJsonPath, handoverDataPath } = await getNodePaths();
+    const text = JSON.stringify(data, null, 2) + '\n';
+    fs.writeFileSync(handoverJsonPath, text, 'utf8');
+    fs.writeFileSync(handoverDataPath, text, 'utf8');
+    return;
+  }
+
+  await fetch('/api/black-box', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
 }
 
 /**
@@ -49,7 +93,7 @@ export async function saveEntry(entry) {
   if (!entry || typeof entry !== 'object') {
     return { ok: false, implemented: true, message: 'saveEntry requires an object.' };
   }
-  const store = readStore();
+  const store = await readStore();
   if (!Array.isArray(store.customEntries)) {
     store.customEntries = [];
   }
@@ -59,7 +103,7 @@ export async function saveEntry(entry) {
     ...entry,
   };
   store.customEntries.push(record);
-  writeStore(store);
+  await writeStore(store);
   return { ok: true, implemented: true, entry: record };
 }
 
@@ -67,7 +111,7 @@ export async function saveEntry(entry) {
  * List all stored engineering context entries (verified facts, debunked claims, and custom entries).
  */
 export async function listEntries() {
-  const store = readStore();
+  const store = await readStore();
   const entries = [
     ...(store.verifiedFacts || []).map((f) => ({ category: 'verified_fact', ...f })),
     ...(store.debunkedClaims || []).map((d) => ({ category: 'debunked_claim', ...d })),
@@ -110,10 +154,14 @@ export async function queryEntries(query = {}) {
  * Generate a concise shift-handover summary for a fresh engineering / AI agent session.
  */
 export async function exportHandover() {
-  const store = readStore();
-  const markdown = fs.existsSync(HANDOVER_MD_PATH)
-    ? fs.readFileSync(HANDOVER_MD_PATH, 'utf8')
-    : '';
+  const store = await readStore();
+  let markdown = '';
+  if (IS_NODE) {
+    const { fs, handoverMdPath } = await getNodePaths();
+    if (fs.existsSync(handoverMdPath)) {
+      markdown = fs.readFileSync(handoverMdPath, 'utf8');
+    }
+  }
   return {
     ok: true,
     implemented: true,
@@ -124,6 +172,6 @@ export async function exportHandover() {
     workcellChanges: store.workcellChanges || [],
     keyFiles: store.keyFiles || [],
     nextActions: store.nextActions || [],
-    briefingMarkdown: markdown,
+    ...(markdown ? { briefingMarkdown: markdown } : {}),
   };
 }
